@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">Caracol Interactivo</string>
     <string name="reveal_password">Mostrar contraseña</string>
+    <string name="hide_password">Ocultar contraseña</string>
     <string name="simulated_level">Nivel simulado: %1$d %%</string>
     <string name="live_mode">En vivo</string>
     <style name="Theme.Caracol" parent="android:style/Theme.Material.Light.NoActionBar">

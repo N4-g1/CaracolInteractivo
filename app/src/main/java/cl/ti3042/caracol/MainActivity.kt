@@ -238,6 +238,7 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, shown ->
                 password.transformationMethod = if (shown) null else PasswordTransformationMethod.getInstance()
                 password.setSelection(password.text.length)
+                setText(if (shown) R.string.hide_password else R.string.reveal_password)
             }
         }
         ui.item(card, reveal)

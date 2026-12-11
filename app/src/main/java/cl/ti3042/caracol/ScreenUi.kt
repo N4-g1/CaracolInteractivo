@@ -65,8 +65,8 @@ internal class ScreenUi(private val context: Context) {
     fun field(hintText: String, input: Int, limit: Int = 128): EditText = EditText(context).apply {
         id = View.generateViewId()
         hint = hintText
-        inputType = input
         setSingleLine(true)
+        inputType = input
         filters = arrayOf(InputFilter.LengthFilter(limit))
         minHeight = dp(52)
         textSize = 16f
