@@ -19,6 +19,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
 import android.text.method.PasswordTransformationMethod
+import android.util.AtomicFile
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -32,9 +33,11 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import java.util.concurrent.Executors
+import org.json.JSONArray
 
 class MainActivity : Activity() {
     private enum class Screen { CONNECTION, MONITOR, ACTUATOR }
@@ -49,7 +52,12 @@ class MainActivity : Activity() {
     private var visible = false
     private var accountsKnown = false
     private var hasAccounts = false
+    private var hasAdmin = false
     private var configuring = false
+    private var administeringAccounts = false
+    private var recovering = false
+    private var recoveryCode: String? = null
+    private var sessionUser = ""
     private var busy = false
     private var desiredRole = Role.EDUCATOR
     private var role: Role? = null
@@ -63,6 +71,9 @@ class MainActivity : Activity() {
     private var shareStatus = ""
     private var remote: RemoteMonitor? = null
     private var remoteToken: String? = null
+    private var directorArchive: AtomicFile? = null
+    private val historySyncLock = Any()
+    private var nextHistorySync = 0L
     private var remoteSnapshot = Snapshot(null, false, null)
     private var remoteObservedAt = 0L
     private var nextPoll = 0L
@@ -72,6 +83,8 @@ class MainActivity : Activity() {
 
     private var bluetooth: BluetoothIo? = null
     private var bluetoothEpoch = 0
+    private var bluetoothTarget: BluetoothDevice? = null
+    private var bluetoothFailures = 0
     private var bluetoothConnected = false
     private var bluetoothReady = false
     private var bluetoothStatus = "Desconectado"
@@ -100,7 +113,7 @@ class MainActivity : Activity() {
             val now = SystemClock.elapsedRealtime()
             if (role != null && now >= expiresAt) {
                 signOut("La sesión venció. Ingresa de nuevo.")
-            } else if (role == Role.EDUCATOR && simulation && now >= nextSample) {
+            } else if (role?.canControlArduino == true && simulation && now >= nextSample) {
                 sampleSimulation()
             } else if (role == Role.DIRECTOR && frozen == null && now >= nextPoll) {
                 poll()
@@ -113,9 +126,12 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         render()
-        background({ store.hasAccounts() }) { result ->
+        background({ store.hasAccounts() to store.hasAdmin() }) { result ->
             accountsKnown = true
-            hasAccounts = result.getOrDefault(false)
+            result.onSuccess { (accounts, admin) ->
+                hasAccounts = accounts
+                hasAdmin = admin
+            }
             if (result.isFailure) status = "No se pudo abrir el almacenamiento local."
             render()
         }
@@ -130,7 +146,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         visible = false
         main.removeCallbacks(tick)
-        if (role == Role.EDUCATOR) {
+        if (role?.canControlArduino == true) {
             stopSource()
             stopShare()
             render()
@@ -154,6 +170,8 @@ class MainActivity : Activity() {
         connectionLabel = null
         actionLabel = null
         sendButton = null
+        if (recoveryCode != null) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
         val root = ui.column().apply { setBackgroundColor(ui.background) }
         root.setOnApplyWindowInsetsListener { view, insets ->
@@ -180,8 +198,23 @@ class MainActivity : Activity() {
             when {
                 !accountsKnown -> ui.item(body, ui.label("Preparando almacenamiento…"))
                 configuring -> setupForm(body)
+                recovering -> recoveryForm(body)
                 else -> loginForm(body)
             }
+        } else if (role == Role.ADMIN && administeringAccounts) {
+            header(body, "Administrar cuentas", Role.ADMIN.label)
+            adminPanel(body)
+            if (!busy) {
+                ui.item(body, ui.button("Volver a Conexión") {
+                    administeringAccounts = false
+                    status = ""
+                    render()
+                })
+                ui.item(body, ui.button("Cerrar sesión") { signOut("Sesión cerrada.") })
+            }
+        } else if (role == Role.EDUCATOR && recoveryCode != null) {
+            header(body, "Crear administrador", "Configuración de cuentas")
+            adminSetup(body)
         } else {
             val title = when (screen) {
                 Screen.CONNECTION -> "Conexión"
@@ -195,7 +228,7 @@ class MainActivity : Activity() {
                 Screen.ACTUATOR -> actuatorScreen(body)
             }
             ui.item(body, ui.button("Cerrar sesión") { signOut("Sesión cerrada.") })
-            if (role == Role.EDUCATOR) root.addView(navigation())
+            if (role?.canControlArduino == true) root.addView(navigation())
         }
         setContentView(root)
         root.requestApplyInsets()
@@ -213,7 +246,7 @@ class MainActivity : Activity() {
 
     private fun loginForm(body: LinearLayout) {
         val card = ui.card("Iniciar sesión")
-        val roles = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        val roles = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
         Role.entries.forEach { option ->
             roles.addView(choice(option.label).apply {
                 isChecked = desiredRole == option
@@ -260,13 +293,23 @@ class MainActivity : Activity() {
             when (desiredRole) {
                 Role.EDUCATOR -> {
                     if (!hasAccounts) { toast("Crea las cuentas en el celular A."); return@button }
-                    startEducator(username, secret)
+                    startLocalSession(Role.EDUCATOR, username, secret)
                 }
                 Role.DIRECTOR -> startDirector(username, secret, endpoint?.text.toString())
+                Role.ADMIN -> {
+                    if (!hasAdmin) { toast("Crea el administrador desde la cuenta de Educadora."); return@button }
+                    startLocalSession(Role.ADMIN, username, secret)
+                }
             }
         }
         ui.enable(submit, !busy)
         ui.item(card, submit)
+        if (!busy) ui.item(card, ui.button("Olvidé mi contraseña") {
+            recovering = true
+            status = ""
+            if (desiredRole == Role.ADMIN && hasAdmin) recoveryCode = store.newRecoveryCode()
+            render()
+        })
         ui.item(body, card)
         if (desiredRole == Role.EDUCATOR && !hasAccounts && !busy) {
             ui.item(body, ui.button("Crear cuentas en este celular") {
@@ -301,7 +344,7 @@ class MainActivity : Activity() {
                 result.onSuccess {
                     hasAccounts = true
                     configuring = false
-                    status = "Cuentas creadas. Ingresa como educadora."
+                    status = "Cuentas creadas. Ingresa como Educadora para configurar el administrador."
                 }.onFailure {
                     status = if (it is IllegalArgumentException) it.message.orEmpty()
                     else "No se pudieron crear las cuentas."
@@ -315,15 +358,151 @@ class MainActivity : Activity() {
         if (!busy) ui.item(body, ui.button("Volver") { configuring = false; status = ""; render() })
     }
 
-    private fun startEducator(user: String, secret: String) {
+    private fun adminSetup(body: LinearLayout) {
+        val code = checkNotNull(recoveryCode)
+        val educatorPassword = ui.field("Contraseña de Educadora", PASSWORD)
+        val user = ui.field("Usuario del administrador", TEXT, 32)
+        val password = ui.field("Contraseña del administrador", PASSWORD)
+        val confirm = ui.field("Repite la contraseña", PASSWORD)
+        val card = ui.card("Cuenta local de administrador")
+        listOf(educatorPassword, user, password, confirm).forEach { ui.item(card, it) }
+        recoveryCodeLabel(card, code)
+        accountStatus(card)
+        ui.item(card, ui.button("Guardé el código y quiero crear la cuenta", true) {
+            val educator = sessionUser
+            val current = educatorPassword.text.toString()
+            val name = user.text.toString()
+            val secret = password.text.toString()
+            if (!validNewPassword(secret, confirm.text.toString())) return@button
+            changeAccount(
+                rejected = "No se pudo confirmar la contraseña de Educadora. Revisa los datos o espera un minuto.",
+                work = { store.createAdmin(educator, current, name, secret, code) }
+            ) {
+                hasAdmin = true
+                recoveryCode = null
+                if (role == Role.EDUCATOR) toast("Administrador creado. Puedes ingresar desde Inicio de sesión.")
+            }
+        }.apply { isEnabled = !busy })
+        ui.item(body, card)
+        accountBack(body)
+    }
+
+    private fun adminPanel(body: LinearLayout) {
+        val card = ui.card("Restablecer una contraseña")
+        val roles = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        val educator = choice(Role.EDUCATOR.label)
+        val director = choice(Role.DIRECTOR.label)
+        roles.addView(educator)
+        roles.addView(director)
+        roles.check(educator.id)
+        ui.item(card, roles)
+        val current = ui.field("Contraseña actual del administrador", PASSWORD)
+        val password = ui.field("Nueva contraseña de la cuenta", PASSWORD)
+        val confirm = ui.field("Repite la nueva contraseña", PASSWORD)
+        listOf(current, password, confirm).forEach { ui.item(card, it) }
+        accountStatus(card)
+        ui.item(card, ui.button("Restablecer contraseña", true) {
+            val user = sessionUser
+            val secret = current.text.toString()
+            val target = if (roles.checkedRadioButtonId == director.id) Role.DIRECTOR else Role.EDUCATOR
+            val replacement = password.text.toString()
+            if (!validNewPassword(replacement, confirm.text.toString())) return@button
+            changeAccount(
+                rejected = "Contraseña de administrador incorrecta o acceso temporalmente bloqueado.",
+                work = { store.resetManagedPassword(user, secret, target, replacement) }
+            ) {
+                if (role == Role.ADMIN) status = "Contraseña de ${target.label} actualizada."
+            }
+        }.apply { isEnabled = !busy })
+        ui.item(body, card)
+    }
+
+    private fun recoveryForm(body: LinearLayout) {
+        val card = ui.card("Recuperar acceso")
+        val nextCode = recoveryCode
+        if (nextCode == null) {
+            val message = if (desiredRole == Role.ADMIN) {
+                "La cuenta de administrador se crea desde la sesión de Educadora en el celular A."
+            } else {
+                "Pide al administrador que restablezca tu contraseña en el celular A."
+            }
+            ui.item(card, ui.label(message, color = ui.softInk))
+        } else {
+            val currentCode = ui.field("Código de recuperación guardado", PASSWORD)
+            val password = ui.field("Nueva contraseña del administrador", PASSWORD)
+            val confirm = ui.field("Repite la nueva contraseña", PASSWORD)
+            listOf(currentCode, password, confirm).forEach { ui.item(card, it) }
+            recoveryCodeLabel(card, nextCode)
+            accountStatus(card)
+            ui.item(card, ui.button("Guardé el nuevo código y quiero recuperar el acceso", true) {
+                val code = currentCode.text.toString().trim()
+                val replacement = password.text.toString()
+                if (!validNewPassword(replacement, confirm.text.toString())) return@button
+                changeAccount(
+                    rejected = "El código es incorrecto o ya se usó.",
+                    work = { store.recoverAdmin(code, replacement, nextCode) }
+                ) {
+                    recoveryCode = null
+                    recovering = false
+                    status = "Contraseña actualizada. Ingresa como Administrador."
+                }
+            }.apply { isEnabled = !busy })
+        }
+        ui.item(body, card)
+        accountBack(body)
+    }
+
+    private fun recoveryCodeLabel(card: LinearLayout, code: String) {
+        ui.item(card, ui.label("Anota este código en un lugar seguro. Lo necesitarás para recuperar al administrador."))
+        ui.item(card, ui.label(code, 17f, true))
+    }
+
+    private fun accountStatus(card: LinearLayout) {
+        if (status.isNotEmpty()) ui.item(card, ui.label(status))
+    }
+
+    private fun accountBack(body: LinearLayout) {
+        if (!busy) ui.item(body, ui.button("Volver") {
+            recovering = false
+            recoveryCode = null
+            status = ""
+            render()
+        })
+    }
+
+    private fun validNewPassword(password: String, confirmation: String): Boolean {
+        if (password.length in 10..128 && password == confirmation) return true
+        toast("Escribe dos veces la misma contraseña de 10 a 128 caracteres.")
+        return false
+    }
+
+    private fun changeAccount(rejected: String, work: () -> Boolean, success: () -> Unit) {
         hideKeyboard()
         busy = true
         status = ""
         render()
-        background({ store.authenticate(Role.EDUCATOR, user, secret) }) { result ->
+        background(work) { result ->
+            busy = false
+            result.onSuccess { changed ->
+                if (changed) success() else status = rejected
+            }.onFailure {
+                status = if (it is IllegalArgumentException) it.message.orEmpty()
+                else "No se pudo guardar el cambio de cuenta."
+            }
+            render()
+        }
+    }
+
+    private fun startLocalSession(accountRole: Role, user: String, secret: String) {
+        hideKeyboard()
+        busy = true
+        status = ""
+        render()
+        background({ store.authenticate(accountRole, user, secret) }) { result ->
             busy = false
             if (result.getOrDefault(false)) {
-                role = Role.EDUCATOR
+                role = accountRole
+                sessionUser = user
                 expiresAt = SystemClock.elapsedRealtime() + SESSION_MS
                 screen = Screen.CONNECTION
             } else status = "Acceso rechazado. Revisa las credenciales o vuelve a intentar en un minuto."
@@ -351,6 +530,8 @@ class MainActivity : Activity() {
             result.onSuccess { (monitor, token) ->
                 remote = monitor
                 remoteToken = token
+                directorArchive = AtomicFile(File(noBackupFilesDir, "history-${endpoint.pin}.json"))
+                nextHistorySync = 0L
                 role = Role.DIRECTOR
                 expiresAt = SystemClock.elapsedRealtime() + SESSION_MS
                 screen = Screen.MONITOR
@@ -370,8 +551,12 @@ class MainActivity : Activity() {
         val oldRemote = remote
         val oldToken = remoteToken
         role = null
+        sessionUser = ""
+        administeringAccounts = false
+        recoveryCode = null
         remote = null
         remoteToken = null
+        directorArchive = null
         remoteSnapshot = Snapshot(null, false, null)
         pollFailures = 0
         polling = false
@@ -385,11 +570,18 @@ class MainActivity : Activity() {
     }
 
     private fun connectionScreen(body: LinearLayout) {
+        if (role == Role.EDUCATOR && !hasAdmin) {
+            ui.item(body, ui.button("Crear administrador") {
+                recoveryCode = store.newRecoveryCode()
+                status = ""
+                render()
+            })
+        }
         val device = ui.card("Caracol del aula")
         connectionLabel = ui.label(bluetoothStatus, 16f, true)
         ui.item(device, connectionLabel!!)
         if (selectedDevice.isNotEmpty()) ui.item(device, ui.label(selectedDevice, color = ui.softInk))
-        if (bluetooth == null) {
+        if (bluetoothTarget == null) {
             ui.item(device, ui.button("Conectar Bluetooth", true, ::selectBluetooth))
             ui.item(device, ui.button("Ajustes de Bluetooth") {
                 startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
@@ -407,26 +599,14 @@ class MainActivity : Activity() {
         }
         ui.item(body, device)
 
-        val share = ui.card("Segundo celular")
-        ui.item(share, ui.label("Los teléfonos deben estar en la misma red Wi-Fi o en una red con acceso entre ellos.",
-            color = ui.softInk))
-        val current = server
-        val button = if (current == null) {
-            ui.button(if (shareBusy) "Iniciando enlace seguro…" else "Compartir por Wi-Fi", true, ::startShare)
-        } else ui.button("Dejar de compartir") { stopShare(); render() }
-        ui.enable(button, !shareBusy)
-        ui.item(share, button)
-        if (current != null) {
-            ui.item(share, ui.label("IP y huella para la directora", 14f, true))
-            ui.item(share, ui.label(current.endpoint.toString(), 13f).apply { setTextIsSelectable(true) })
-            ui.item(share, ui.button("Copiar IP y huella") {
-                getSystemService(ClipboardManager::class.java)
-                    .setPrimaryClip(ClipData.newPlainText("Caracol · IP y huella", current.endpoint.toString()))
-                toast("IP y huella copiadas.")
+        if (role == Role.EDUCATOR) shareCard(body)
+        if (role == Role.ADMIN) {
+            ui.item(body, ui.button("Administrar cuentas") {
+                administeringAccounts = true
+                status = ""
+                render()
             })
         }
-        if (shareStatus.isNotEmpty()) ui.item(share, ui.label(shareStatus, color = ui.warning))
-        ui.item(body, share)
 
         val demo = ui.card("Ensayo sin Arduino")
         ui.item(demo, ui.label("Los valores de este modo se identifican como simulación.", color = ui.softInk))
@@ -463,6 +643,29 @@ class MainActivity : Activity() {
         ui.item(body, demo)
     }
 
+    private fun shareCard(body: LinearLayout) {
+        val share = ui.card("Segundo celular")
+        ui.item(share, ui.label("Los teléfonos deben estar en la misma red Wi-Fi o en una red con acceso entre ellos.",
+            color = ui.softInk))
+        val current = server
+        val button = if (current == null) {
+            ui.button(if (shareBusy) "Iniciando enlace seguro…" else "Compartir por Wi-Fi", true, ::startShare)
+        } else ui.button("Dejar de compartir") { stopShare(); render() }
+        ui.enable(button, !shareBusy)
+        ui.item(share, button)
+        if (current != null) {
+            ui.item(share, ui.label("IP y huella para la directora", 14f, true))
+            ui.item(share, ui.label(current.endpoint.toString(), 13f).apply { setTextIsSelectable(true) })
+            ui.item(share, ui.button("Copiar IP y huella") {
+                getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText("Caracol · IP y huella", current.endpoint.toString()))
+                toast("IP y huella copiadas.")
+            })
+        }
+        if (shareStatus.isNotEmpty()) ui.item(share, ui.label(shareStatus, color = ui.warning))
+        ui.item(body, share)
+    }
+
     private fun startShare() {
         val address = wifiAddress(this)
         if (address == null) { toast("Conecta este teléfono a una red Wi-Fi IPv4."); return }
@@ -491,7 +694,7 @@ class MainActivity : Activity() {
 
     @SuppressLint("MissingPermission")
     private fun selectBluetooth() {
-        if (role != Role.EDUCATOR) return
+        if (role?.canControlArduino != true) return
         if (Build.VERSION.SDK_INT >= 31 &&
             checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), BLUETOOTH_REQUEST)
@@ -531,30 +734,53 @@ class MainActivity : Activity() {
 
     @SuppressLint("MissingPermission")
     private fun connectBluetooth(device: BluetoothDevice, displayName: String) {
+        if (role?.canControlArduino != true) return
         stopSource()
         feed.reset()
         selectedDevice = displayName
+        bluetoothTarget = device
+        preferences.edit().putString("bluetooth", device.address).apply()
+        openBluetooth(device)
+    }
+
+    private fun openBluetooth(device: BluetoothDevice) {
         val attempt = ++bluetoothEpoch
         bluetooth = try {
             BluetoothIo(device) { event ->
                 main.post { if (attempt == bluetoothEpoch && visible) onBluetooth(event) }
             }
         } catch (_: Exception) {
-            bluetoothStatus = "No se pudo abrir Bluetooth"
-            render()
+            retryBluetooth()
             return
         }
-        preferences.edit().putString("bluetooth", device.address).apply()
         bluetoothStatus = "Conectando…"
         bluetooth?.start()
         main.postDelayed({
-            if (attempt == bluetoothEpoch && bluetooth != null && !bluetoothConnected) {
-                stopSource()
-                bluetoothStatus = "Conexión agotada. Revisa el HC-05."
-                render()
+            if (attempt == bluetoothEpoch && !bluetoothReady) {
+                retryBluetooth()
             }
         }, 10_000)
         render()
+    }
+
+    private fun retryBluetooth() {
+        val device = bluetoothTarget ?: return
+        val attempt = ++bluetoothEpoch
+        bluetooth?.close()
+        bluetooth = null
+        bluetoothConnected = false
+        bluetoothReady = false
+        clearPending()
+        feed.disconnect()
+        val delaySeconds = (1 shl bluetoothFailures).coerceAtMost(15)
+        bluetoothFailures = (bluetoothFailures + 1).coerceAtMost(4)
+        bluetoothStatus = "Reconexión Bluetooth en ${delaySeconds} s"
+        updateUi()
+        main.postDelayed({
+            if (attempt == bluetoothEpoch && visible && role?.canControlArduino == true) {
+                openBluetooth(device)
+            }
+        }, delaySeconds * 1000L)
     }
 
     private fun onBluetooth(event: BluetoothIo.Event) {
@@ -564,35 +790,28 @@ class MainActivity : Activity() {
                 bluetoothStatus = "Vinculado · esperando al Arduino"
             }
             BluetoothIo.Event.Stale -> {
-                bluetoothReady = false
-                feed.disconnect()
-                bluetoothStatus = "Sin lecturas recientes. Rearma el dispositivo."
-                clearPending()
+                retryBluetooth()
             }
             BluetoothIo.Event.Disconnected -> {
-                stopSource()
-                bluetoothStatus = "Bluetooth desconectado · estado sin confirmar"
-                if (screen == Screen.CONNECTION) render()
+                retryBluetooth()
             }
             is BluetoothIo.Event.Data -> when (val data = event.message) {
                 SerialMessage.Ready -> {
                     bluetoothReady = true
+                    bluetoothFailures = 0
                     bluetoothStatus = "En servicio"
                 }
                 SerialMessage.Boot -> {
-                    bluetoothReady = false
-                    feed.disconnect()
-                    bluetoothStatus = "Arduino reiniciado. Pulsa Rearmar."
-                    clearPending()
+                    if (bluetoothReady) retryBluetooth()
                 }
                 is SerialMessage.Telemetry -> {
                     if (!data.reading.armed) {
-                        bluetoothReady = false
-                        bluetoothStatus = "Estado seguro confirmado · rearme requerido"
-                        clearPending()
+                        retryBluetooth()
+                        return
                     }
                     publish(data.reading)
                 }
+                is SerialMessage.Buffered -> if (bluetoothReady) saveReading(data.reading)
                 is SerialMessage.Ack -> if (pending == data.id) {
                     pending = null
                     actionStatus = when (data.result) {
@@ -613,6 +832,8 @@ class MainActivity : Activity() {
 
     private fun stopSource() {
         ++bluetoothEpoch
+        bluetoothTarget = null
+        bluetoothFailures = 0
         bluetooth?.close()
         bluetooth = null
         bluetoothConnected = false
@@ -631,9 +852,13 @@ class MainActivity : Activity() {
 
     private fun publish(reading: Reading) {
         feed.publish(reading)
+        saveReading(reading)
+    }
+
+    private fun saveReading(reading: Reading) {
         writes.execute {
             runCatching { store.record(reading) }.onFailure {
-                main.post { if (visible && role == Role.EDUCATOR) toast("No se pudo guardar una lectura.") }
+                main.post { if (visible && role?.canControlArduino == true) toast("No se pudo guardar una lectura.") }
             }
         }
     }
@@ -684,7 +909,7 @@ class MainActivity : Activity() {
     }
 
     private fun sendAction() {
-        if (role != Role.EDUCATOR || !feed.snapshot().fresh || pending != null) return
+        if (role?.canControlArduino != true || !feed.snapshot().fresh || pending != null) return
         if (simulation) {
             if (selectedAction == Action.SHOW && simulationValue >= NOISE_THRESHOLD) {
                 actionStatus = "Mostrar rechazado por nivel alto (simulación)."
@@ -718,6 +943,7 @@ class MainActivity : Activity() {
         if (polling) return
         polling = true
         val started = SystemClock.elapsedRealtime()
+        val archive = directorArchive?.takeIf { started >= nextHistorySync }
         background({ source.snapshot(token) }) { result ->
             if (remote !== source || token != remoteToken) return@background
             polling = false
@@ -726,6 +952,27 @@ class MainActivity : Activity() {
                 remoteObservedAt = SystemClock.elapsedRealtime()
                 pollFailures = 0
                 nextPoll = started + 1_000
+                if (archive != null) {
+                    nextHistorySync = started + 10_000
+                    background({
+                        val records = source.history(token)
+                        val payload = JSONArray(records.map(Reading::json)).toString().toByteArray(Charsets.UTF_8)
+                        synchronized(historySyncLock) {
+                            val output = archive.startWrite()
+                            try {
+                                output.write(payload)
+                                archive.finishWrite(output)
+                            } catch (error: Exception) {
+                                archive.failWrite(output)
+                                throw error
+                            }
+                        }
+                    }) { sync ->
+                        if (remote === source && remoteToken == token && sync.isFailure) {
+                            nextHistorySync = SystemClock.elapsedRealtime() + 5_000
+                        }
+                    }
+                }
             }.onFailure {
                 if (it is Unauthorized) { signOut("La sesión de monitoreo terminó."); return@background }
                 remoteSnapshot = currentSnapshot().copy(online = false)
@@ -748,19 +995,27 @@ class MainActivity : Activity() {
         val currentRole = role ?: return
         val source = remote
         val token = remoteToken
+        val archive = directorArchive
         background({
-            if (currentRole == Role.EDUCATOR) store.recent()
-            else requireNotNull(source).history(requireNotNull(token))
+            if (currentRole.canControlArduino) store.recent() to false
+            else try {
+                requireNotNull(source).history(requireNotNull(token)).take(30) to false
+            } catch (error: java.io.IOException) {
+                if (error is Unauthorized || error is javax.net.ssl.SSLException || archive == null) throw error
+                val saved = synchronized(historySyncLock) { archive.readFully() }
+                Reading.listFromJson(JSONArray(String(saved, Charsets.UTF_8))).take(30) to true
+            }
         }) { result ->
             if (!visible || role != currentRole || token != remoteToken) return@background
-            result.onSuccess { rows ->
+            result.onSuccess { (rows, cached) ->
                 val formatter = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM)
                 val items = rows.map { reading ->
                     val state = if (!reading.armed) "Seguro" else if (reading.hidden) "Escondido" else "Feliz"
                     formatter.format(Date(reading.capturedAt)) + " · "+ reading.percent + " % · " + state +
                         if (reading.simulated) " · Simulación" else " · Arduino"
                 }
-                val dialog = AlertDialog.Builder(this).setTitle("Últimas lecturas").setPositiveButton("Cerrar", null)
+                val title = if (cached) "Últimas lecturas guardadas sin conexión" else "Últimas lecturas"
+                val dialog = AlertDialog.Builder(this).setTitle(title).setPositiveButton("Cerrar", null)
                 if (items.isEmpty()) dialog.setMessage("Todavía no hay lecturas guardadas.")
                 else dialog.setItems(items.toTypedArray(), null)
                 dialog.show()
@@ -809,7 +1064,7 @@ class MainActivity : Activity() {
         })
         actionLabel.display(actionStatus)
         val local = feed.snapshot()
-        ui.enable(sendButton, role == Role.EDUCATOR && pending == null && local.fresh &&
+        ui.enable(sendButton, role?.canControlArduino == true && pending == null && local.fresh &&
             (simulation || (bluetoothReady && local.reading?.armed == true)))
     }
 

@@ -1,28 +1,41 @@
-#include <SoftwareSerial.h>
 #include <avr/wdt.h>
 #include <stdio.h>
 #include <string.h>
 
-// Arduino Uno. RX D2 <- HC-05 TX, TX D3 -> divisor de voltaje -> HC-05 RX.
-SoftwareSerial radio(2, 3);
-constexpr uint8_t MATRIX_DATA = 4;
-constexpr uint8_t MATRIX_CLOCK = 5;
-constexpr uint8_t MATRIX_CS = 6;
-constexpr uint8_t ALERT_LED = 7;
-constexpr uint8_t BUZZER = 8;
-constexpr uint8_t POT = A0;
+// Arduino Uno. RX D0 <- HC-05 TX, TX D1 -> divisor de voltaje -> HC-05 RX.
+HardwareSerial &radio = Serial;
+// 1088AS: los ánodos forman las filas. Cada columna lleva una resistencia.
+constexpr uint8_t ROWS[8] = {2, 3, 4, 5, 6, 7, 8, 9};
+constexpr uint8_t COLUMNS[8] = {10, 11, 12, 13, A0, A1, A2, A3};
+constexpr uint8_t BUZZER = A5;
+constexpr uint8_t POT = A4;
+constexpr bool PASSIVE_BUZZER = true;
+constexpr unsigned int BUZZER_HZ = 1000;
 constexpr uint16_t THRESHOLD = 512;
 constexpr unsigned long HEARTBEAT_TIMEOUT = 3000;
 constexpr unsigned long BEEP_MS = 140;
+constexpr unsigned long ROW_US = 1000;
+constexpr unsigned long FRAME_MS = 150;
 
-const uint8_t HAPPY[8] = {
-  0b00001010, 0b00001110, 0b01101110, 0b10011000,
-  0b10111000, 0b10011010, 0b11111100, 0b01111000
+const uint8_t WALK[][8] = {
+  {0x00, 0x00, 0x50, 0x7C, 0x72, 0x2A, 0x1F, 0x00},
+  {0x00, 0x00, 0xA0, 0xF8, 0xE4, 0x54, 0x3E, 0x00}
 };
-const uint8_t HIDDEN[8] = {
-  0b00000000, 0b00111000, 0b01000100, 0b10000010,
-  0b10011010, 0b10001010, 0b01111100, 0b00000000
+const uint8_t SCARED[][8] = {
+  {0x00, 0x00, 0x01, 0x1C, 0xA2, 0xAA, 0x1C, 0x00},
+  {0x00, 0x00, 0x82, 0x39, 0x44, 0x54, 0x38, 0x00}
 };
+const uint8_t ALERT[][8] = {
+  {0x00, 0x00, 0x50, 0x7C, 0x72, 0x2A, 0x1F, 0x00},
+  {0x00, 0xA1, 0xA1, 0xF8, 0xE5, 0x54, 0x3E, 0x00}
+};
+const uint8_t HIDE[][8] = {
+  {0x00, 0x50, 0x50, 0x7C, 0x72, 0x2A, 0x1F, 0x00},
+  {0x00, 0xA0, 0xA0, 0xF8, 0xE4, 0x54, 0x3E, 0x00},
+  {0x00, 0x00, 0x88, 0x7C, 0x72, 0x2A, 0x1F, 0x00},
+  {0x00, 0x00, 0x00, 0x5C, 0x72, 0x2A, 0x1E, 0x00}
+};
+const uint8_t SHELL[8] = {0x00, 0x00, 0x00, 0x38, 0x44, 0x54, 0x38, 0x00};
 
 bool armed = false;
 bool manualHide = false;
@@ -31,8 +44,22 @@ bool alarm = false;
 bool beeping = false;
 unsigned long lastHeartbeat = 0;
 unsigned long beepStartedAt = 0;
+unsigned long animationStartedAt = 0;
+unsigned long rowStartedAt = 0;
+uint8_t activeRow = 7;
+const uint8_t *displayFrame = SHELL;
 unsigned long sequence = 0;
 uint16_t raw = 0;
+struct OfflineSample {
+  unsigned long sequence;
+  unsigned long takenAt;
+  uint16_t level;
+};
+constexpr uint8_t OFFLINE_CAPACITY = 32;
+OfflineSample offline[OFFLINE_CAPACITY];
+uint8_t offlineHead = 0;
+uint8_t offlineCount = 0;
+unsigned long lastOfflineSample = 0;
 char inputLine[64];
 uint8_t inputSize = 0;
 bool discardLine = false;
@@ -44,16 +71,36 @@ void clearWatchdog() {
   wdt_disable();
 }
 
-void matrixWrite(uint8_t address, uint8_t value) {
-  digitalWrite(MATRIX_CS, LOW);
-  shiftOut(MATRIX_DATA, MATRIX_CLOCK, MSBFIRST, address);
-  shiftOut(MATRIX_DATA, MATRIX_CLOCK, MSBFIRST, value);
-  digitalWrite(MATRIX_CS, HIGH);
+const uint8_t *animationFrame(unsigned long now) {
+  if (!armed) return SHELL;
+  const unsigned long frame = (now - animationStartedAt) / FRAME_MS;
+  if (alarm) {
+    // Tres ciclos de aviso antes de alternar los cuadros del caracol asustado.
+    return frame < 6 ? ALERT[frame % 2] : SCARED[frame % 2];
+  }
+  if (hidden) return frame < 4 ? HIDE[frame] : SHELL;
+  return WALK[frame % 2];
 }
 
-void drawCaracol(bool hide) {
-  const uint8_t *sprite = hide ? HIDDEN : HAPPY;
-  for (uint8_t row = 0; row < 8; ++row) matrixWrite(row + 1, sprite[row]);
+void refreshMatrix(unsigned long now) {
+  const unsigned long ticks = micros();
+  if (ticks - rowStartedAt < ROW_US) return;
+  digitalWrite(ROWS[activeRow], LOW);
+  activeRow = (activeRow + 1) % 8;
+  if (activeRow == 0) displayFrame = animationFrame(now);
+  const uint8_t pixels = displayFrame[activeRow];
+  // Las columnas apagadas quedan en alta impedancia y sin pull-up.
+  for (uint8_t col = 0; col < 8; ++col) {
+    const bool on = pixels & (0x80 >> col);
+    pinMode(COLUMNS[col], on ? OUTPUT : INPUT);
+  }
+  digitalWrite(ROWS[activeRow], HIGH);
+  rowStartedAt = ticks;
+}
+
+void stopBuzzer() {
+  if (PASSIVE_BUZZER) noTone(BUZZER);
+  digitalWrite(BUZZER, LOW);
 }
 
 void safeState() {
@@ -62,9 +109,8 @@ void safeState() {
   hidden = true;
   alarm = false;
   beeping = false;
-  digitalWrite(ALERT_LED, LOW);
-  digitalWrite(BUZZER, LOW);
-  drawCaracol(true);
+  stopBuzzer();
+  displayFrame = SHELL;
 }
 
 void updateOutputs(unsigned long now) {
@@ -73,21 +119,17 @@ void updateOutputs(unsigned long now) {
   if (newAlarm && !alarm) {
     beepStartedAt = now;
     beeping = true;
-    digitalWrite(BUZZER, HIGH);
+    if (PASSIVE_BUZZER) tone(BUZZER, BUZZER_HZ, BEEP_MS);
+    else digitalWrite(BUZZER, HIGH);
   }
   if (beeping && (!newAlarm || now - beepStartedAt >= BEEP_MS)) {
     beeping = false;
-    digitalWrite(BUZZER, LOW);
+    stopBuzzer();
   }
-  if (alarm != newAlarm) {
-    alarm = newAlarm;
-    digitalWrite(ALERT_LED, alarm ? HIGH : LOW);
-  }
-  const bool nextHidden = manualHide || alarm;
-  if (nextHidden != hidden) {
-    hidden = nextHidden;
-    drawCaracol(hidden);
-  }
+  const bool nextHidden = manualHide || newAlarm;
+  if (newAlarm != alarm || nextHidden != hidden) animationStartedAt = now;
+  alarm = newAlarm;
+  hidden = nextHidden;
 }
 
 void sendLine(const char *line) {
@@ -101,6 +143,25 @@ void sendReading() {
       static_cast<unsigned int>(raw), static_cast<unsigned int>(hidden),
       static_cast<unsigned int>(alarm), static_cast<unsigned int>(armed));
   sendLine(response);
+}
+
+void captureOffline(unsigned long now) {
+  if (armed || now - lastOfflineSample < 1000) return;
+  lastOfflineSample = now;
+  offline[offlineHead] = {++sequence, now, raw};
+  offlineHead = (offlineHead + 1) % OFFLINE_CAPACITY;
+  if (offlineCount < OFFLINE_CAPACITY) ++offlineCount;
+}
+
+void sendOfflineReading(unsigned long now) {
+  if (offlineCount == 0 || radio.availableForWrite() < 32) return;
+  const uint8_t oldest = (offlineHead + OFFLINE_CAPACITY - offlineCount) % OFFLINE_CAPACITY;
+  const OfflineSample &sample = offline[oldest];
+  char response[32];
+  snprintf(response, sizeof(response), "B,%lu,%u,%lu", sample.sequence,
+      static_cast<unsigned int>(sample.level), now - sample.takenAt);
+  sendLine(response);
+  --offlineCount;
 }
 
 void sendAck(uint16_t id, const char *result) {
@@ -133,6 +194,7 @@ void processLine(const char *line) {
   if (strcmp(line, "H") == 0) {
     if (armed) lastHeartbeat = now;
     sendReading();
+    if (armed) sendOfflineReading(now);
     return;
   }
   const char command = line[0];
@@ -172,21 +234,14 @@ void checkSerial() {
 }
 
 void setup() {
-  digitalWrite(ALERT_LED, LOW);
-  digitalWrite(BUZZER, LOW);
-  digitalWrite(MATRIX_CS, HIGH);
-  pinMode(ALERT_LED, OUTPUT);
+  for (uint8_t i = 0; i < 8; ++i) {
+    digitalWrite(ROWS[i], LOW);
+    pinMode(ROWS[i], OUTPUT);
+    digitalWrite(COLUMNS[i], LOW);
+    pinMode(COLUMNS[i], INPUT);
+  }
   pinMode(BUZZER, OUTPUT);
-  pinMode(MATRIX_DATA, OUTPUT);
-  pinMode(MATRIX_CLOCK, OUTPUT);
-  pinMode(MATRIX_CS, OUTPUT);
-  matrixWrite(0x0F, 0);
-  matrixWrite(0x0C, 0);
-  matrixWrite(0x09, 0);
-  matrixWrite(0x0B, 7);
-  matrixWrite(0x0A, 2);
   safeState();
-  matrixWrite(0x0C, 1);
   radio.begin(9600);
   sendLine("BOOT");
   wdt_enable(WDTO_2S);
@@ -201,5 +256,7 @@ void loop() {
     sendReading();
   }
   updateOutputs(now);
+  captureOffline(now);
+  refreshMatrix(now);
   checkSerial();
 }

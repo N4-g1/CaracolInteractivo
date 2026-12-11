@@ -8,7 +8,9 @@ const val NOISE_THRESHOLD = 512
 const val STALE_MS = 3_000L
 const val SESSION_MS = 60 * 60_000L
 
-enum class Role(val label: String) { EDUCATOR("Educadora"), DIRECTOR("Directora") }
+enum class Role(val label: String, val canControlArduino: Boolean) {
+    EDUCATOR("Educadora", true), DIRECTOR("Directora", false), ADMIN("Administrador", true)
+}
 enum class Action(val wire: String, val label: String) {
     HIDE("E", "Esconder"), SHOW("M", "Mostrar")
 }
@@ -90,6 +92,7 @@ class LiveFeed {
 
 sealed interface SerialMessage {
     data class Telemetry(val reading: Reading) : SerialMessage
+    data class Buffered(val reading: Reading) : SerialMessage
     data class Ack(val id: Int, val result: String) : SerialMessage
     data object Ready : SerialMessage
     data object Boot : SerialMessage
@@ -99,6 +102,15 @@ fun parseSerial(line: String): SerialMessage? {
     if (line == "LISTO") return SerialMessage.Ready
     if (line == "BOOT") return SerialMessage.Boot
     val parts = line.split(',')
+    if (parts.size == 4 && parts[0] == "B") {
+        val sequence = parts[1].toLongOrNull() ?: return null
+        val raw = parts[2].toIntOrNull() ?: return null
+        val age = parts[3].toLongOrNull() ?: return null
+        if (sequence !in 0..0xffff_ffffL || raw !in 0..1023 || age !in 0..0xffff_ffffL) return null
+        return SerialMessage.Buffered(
+            Reading(sequence, raw, true, false, false, false, System.currentTimeMillis() - age)
+        )
+    }
     if (parts.size == 3 && parts[0] == "A") {
         val id = parts[1].toIntOrNull() ?: return null
         return if (id in 1..60_000 && parts[2] in listOf("OK", "RUIDO", "SEGURO")) {

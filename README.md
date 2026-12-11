@@ -1,6 +1,6 @@
 # Caracol Interactivo
 
-Proyecto Android de la Unidad 2 de TI3042. El celular de la educadora controla la maqueta por Bluetooth Classic. El de la directora consulta las lecturas y el historial por Wi-Fi en modo de solo lectura. Ambos usan la misma APK.
+Proyecto Android de TI3042. El celular de la educadora controla la maqueta por Bluetooth Classic. El de la directora consulta las lecturas y el historial por Wi-Fi en modo de solo lectura. Ambos usan la misma APK.
 
 ## Abrir y compilar
 
@@ -19,7 +19,37 @@ Proyecto Android de la Unidad 2 de TI3042. El celular de la educadora controla l
 
 La aplicación identifica las lecturas de simulación. El porcentaje se deriva de un valor de 0 a 1023 y representa ruido simulado.
 
+## Administrador y recuperación
 
+- En el celular A, ingresa como **Educadora** y pulsa **Crear administrador**. Elige el usuario y la contraseña y guarda el código de recuperación que aparece antes de confirmar.
+- El **Administrador** puede conectar el Arduino por Bluetooth, ver las lecturas y usar el **Activador**.
+- Para cambiar la contraseña de **Educadora** o **Directora**, ingresa como **Administrador** en el celular A y abre **Administrar cuentas** desde **Conexión**. Selecciona la cuenta y confirma con tu contraseña de administrador.
+- Si olvidas la contraseña de administrador, selecciona ese rol y pulsa **Olvidé mi contraseña**. Ingresa el código guardado y conserva el nuevo código que aparece. Al confirmar el cambio, el código anterior deja de funcionar.
+
+## Montaje de Arduino Uno
+
+El montaje usa una matriz **1088AS de 16 patas** conectada al Uno. Identifica la pata 1 mediante la muesca y verifica la numeración de tu pieza con el [pinout de la 1088AS](https://blog.uelectronics.com/tarjetas-desarrollo/arduino/como-programar-y-a-hacer-la-conexion-matriz-led8x8/). Usa las patas de la matriz de la tabla y los pines del Uno indicados aquí.
+
+| Componente | Conexión |
+| --- | --- |
+| Potenciómetro | Pata central a A4, extremos a 5 V y GND |
+| HC-05 | TXD a D0 (RX). D1 (TX) a RXD por el divisor. GND común y alimentación según la placa del módulo |
+| Zumbador piezoeléctrico pasivo | Positivo a A5 y negativo a GND |
+
+| Señal | 1088AS, patas en orden | Arduino Uno, pines en el mismo orden |
+| --- | --- | --- |
+| Filas F1 a F8, ánodos | 9, 14, 8, 12, 1, 7, 2, 5 | D2, D3, D4, D5, D6, D7, D8, D9 |
+| Columnas C1 a C8, cátodos | 13, 3, 4, 10, 6, 11, 15, 16 | D10, D11, D12, D13, A0, A1, A2, A3 |
+
+Instala **una resistencia de 2,7 kΩ en serie por cada columna**. En este montaje el Uno alimenta toda la fila activa por un solo pin, así que la resistencia limita la suma de las corrientes de los LED de esa fila. Si el zumbador es activo, cambia `PASSIVE_BUZZER` a `false`. Si requiere más corriente de la que puede entregar un pin, usa una etapa con transistor.
+
+El HC-05 usa **9600 baudios en modo de datos**. Conecta **1 kΩ** entre D1 y el nodo de RXD y **2 kΩ** entre ese nodo y GND. D0 y D1 también se usan para cargar el sketch por USB. Con el Uno apagado, desconecta los dos cables de señal del HC-05 antes de cargar **firmware/CaracolArduino/CaracolArduino.ino** con la placa **Arduino Uno** seleccionada. Apaga el Uno antes de volver a conectarlos.
+
+La alerta se muestra en la matriz y en la app. Al iniciar o tras tres segundos sin pulso válido, el Arduino muestra el caparazón y silencia el zumbador. El firmware vuelve a operar después de **INICIO** y responde **LISTO**. Durante la operación usa **H** para el pulso y muestreo, **E,id** o **M,id** para las acciones, **A,id,resultado** para la confirmación y **T,secuencia,entrada,oculto,alerta,armado** para el estado.
+
+Durante una sesión visible de la educadora, la app reintenta Bluetooth después de 1, 2, 4, 8 y hasta 15 segundos. El Uno guarda las últimas 32 lecturas, una por segundo, mientras está desarmado. Tras rearmarse, envía hasta una lectura pendiente por pulso como **B,secuencia,entrada,antigüedad_ms**. La app incorpora esas lecturas al historial sin reemplazar el estado en vivo. El búfer del Uno es volátil y cada trama se retira al enviarla por UART, sin acuse de persistencia.
+
+El segundo Android sincroniza una copia privada del historial de la educadora mientras dura la sesión autenticada por HTTPS. Si la red se corta, **Ver historial** puede mostrar la última copia guardada. Ambos almacenamientos conservan hasta 300 lecturas.
 
 ## Estructura
 
@@ -29,4 +59,19 @@ La aplicación identifica las lecturas de simulación. El porcentaje se deriva d
 - **LocalNetwork.kt** ofrece autenticación y consulta por HTTPS local. Verifica la huella SHA-256 del certificado de A y usa tokens de sesión temporales. El servidor publica solo lectura.
 - **firmware/** contiene el firmware de la maqueta y su estado seguro.
 
+## Validación para la exposición
 
+| Prueba | Resultado esperado |
+| --- | --- |
+| Login correcto, contraseña errónea y cinco fallos | Se respeta el rol y se aplica una espera de 60 s tras cinco fallos |
+| Dos Android, misma red | B recibe lecturas y consulta el historial. Solo A envía órdenes |
+| Huella incorrecta | B rechaza el enlace HTTPS antes de autenticarse |
+| Perilla por debajo y por encima del umbral | El estado automático cambia y Mostrar se rechaza con nivel alto |
+| Corte Bluetooth o reinicio de Arduino | Caparazón en la matriz y zumbador silenciado. El control se recupera tras el rearme |
+| Corte Wi-Fi en B | Los datos se marcan como desactualizados y A mantiene el control Bluetooth |
+
+Captura únicamente cuentas de prueba y datos de la maqueta al documentar la exposición.
+
+## Demostración serial en Tinkercad
+
+Abre el [circuito de alerta](https://www.tinkercad.com/things/1eBrsMlcKzo/editel). El potenciómetro del simulador usa A0, el LED D7 y el piezo D8. Pega **firmware/CaracolTinkercad/CaracolTinkercad.ino** en **Code → Text**. Inicia la simulación y abre el **Serial Monitor**. Envía **INICIO**, después **H** y prueba **E,1** o **M,2**. El monitor reemplaza al HC-05 en esta demostración. Deja pasar tres segundos sin **H** para comprobar el estado seguro.

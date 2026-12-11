@@ -191,7 +191,7 @@ class MonitorServer(address: Inet4Address, private val store: DataStore, private
         when {
             method == "GET" && path == "/snapshot" -> respond(socket, 200, feed.snapshot().json())
             method == "GET" && path == "/history" -> respond(socket, 200,
-                JSONObject().put("readings", JSONArray(store.recent().map(Reading::json))))
+                JSONObject().put("readings", JSONArray(store.recent(300).map(Reading::json))))
             method == "POST" && path == "/logout" -> {
                 sessions.remove(token)
                 respond(socket, 200)
@@ -263,7 +263,7 @@ class RemoteMonitor(private val endpoint: Endpoint) {
                 connection.outputStream.use { it.write(bytes) }
             }
             when (connection.responseCode) {
-                200 -> return connection.inputStream.use { JSONObject(readLimited(it, 16_384)) }
+                200 -> return connection.inputStream.use { JSONObject(readLimited(it, 65_536)) }
                 401 -> throw Unauthorized()
                 else -> throw IOException("El servidor no pudo completar la solicitud.")
             }

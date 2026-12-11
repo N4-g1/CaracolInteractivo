@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.util.Base64
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -18,7 +19,7 @@ import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 
-class DataStore(context: Context) : SQLiteOpenHelper(context, "caracol.db", null, 1) {
+class DataStore(context: Context) : SQLiteOpenHelper(context, "caracol.db", null, 2) {
     private data class Account(val iv: ByteArray, val data: ByteArray)
     private data class Attempts(val count: Int = 0, val until: Long = 0)
 
@@ -29,15 +30,108 @@ class DataStore(context: Context) : SQLiteOpenHelper(context, "caracol.db", null
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE accounts (role TEXT PRIMARY KEY, iv BLOB NOT NULL, verifier BLOB NOT NULL)")
         db.execSQL("CREATE TABLE readings (id INTEGER PRIMARY KEY, seq INTEGER NOT NULL, raw INTEGER NOT NULL, hidden INTEGER NOT NULL, alarm INTEGER NOT NULL, armed INTEGER NOT NULL, demo INTEGER NOT NULL, captured INTEGER NOT NULL)")
+        createRecoveryTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        error("No existe una migración para la versión indicada.")
+        if (oldVersion < 2) createRecoveryTable(db)
+    }
+
+    private fun createRecoveryTable(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE admin_recovery (id INTEGER PRIMARY KEY CHECK(id = 1), digest BLOB NOT NULL)")
     }
 
     @Synchronized fun hasAccounts(): Boolean = readableDatabase
-        .rawQuery("SELECT count(*) FROM accounts", null)
-        .use { it.moveToFirst() && it.getInt(0) == Role.entries.size }
+        .rawQuery("SELECT count(*) FROM accounts WHERE role IN (?, ?)",
+            arrayOf(Role.EDUCATOR.name, Role.DIRECTOR.name))
+        .use { it.moveToFirst() && it.getInt(0) == 2 }
+
+    @Synchronized fun hasAdmin(): Boolean = account(Role.ADMIN) != null
+
+    fun newRecoveryCode(): String = Base64.encodeToString(ByteArray(24).also(random::nextBytes),
+        Base64.NO_WRAP or Base64.NO_PADDING or Base64.URL_SAFE)
+
+    @Synchronized fun createAdmin(
+        educator: String, educatorPassword: String, username: String, password: String, recoveryCode: String
+    ): Boolean {
+        val name = normalize(username)
+        require(USER.matches(name)) { "Usa de 3 a 32 caracteres (letras, números, ., _ o -)." }
+        validatePassword(password)
+        if (!authenticate(Role.EDUCATOR, educator, educatorPassword)) return false
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            check(hasAccounts() && !hasAdmin()) { "El administrador ya existe o faltan las cuentas iniciales." }
+            require(name != accountName(Role.EDUCATOR) && name != accountName(Role.DIRECTOR)) {
+                "Elige un usuario distinto al de Educadora y Directora."
+            }
+            db.insertOrThrow("accounts", null, createRecord(Role.ADMIN, name, password))
+            saveRecoveryCode(db, recoveryCode)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return true
+    }
+
+    @Synchronized fun resetManagedPassword(
+        admin: String, adminPassword: String, target: Role, newPassword: String
+    ): Boolean {
+        require(target == Role.EDUCATOR || target == Role.DIRECTOR)
+        validatePassword(newPassword)
+        if (!authenticate(Role.ADMIN, admin, adminPassword)) return false
+        updatePassword(writableDatabase, target, newPassword)
+        attempts.remove(target)
+        return true
+    }
+
+    @Synchronized fun recoverAdmin(code: String, newPassword: String, nextCode: String): Boolean {
+        validatePassword(newPassword)
+        if (!RECOVERY_CODE.matches(code) || code == nextCode) return false
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val expected = db.rawQuery("SELECT digest FROM admin_recovery WHERE id = 1", null)
+                .use { if (it.moveToFirst()) it.getBlob(0) else null } ?: return false
+            if (!MessageDigest.isEqual(expected, recoveryDigest(code))) return false
+            updatePassword(db, Role.ADMIN, newPassword)
+            saveRecoveryCode(db, nextCode)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        attempts.remove(Role.ADMIN)
+        return true
+    }
+
+    private fun updatePassword(db: SQLiteDatabase, role: Role, password: String) {
+        val name = accountName(role)
+        check(db.update("accounts", createRecord(role, name, password), "role = ?", arrayOf(role.name)) == 1)
+    }
+
+    private fun accountName(role: Role): String {
+        val stored = decryptAccount(role, checkNotNull(account(role)))
+        return try {
+            String(stored, SALT_BYTES + VERIFIER_BYTES, stored.size - SALT_BYTES - VERIFIER_BYTES, Charsets.UTF_8)
+        } finally {
+            stored.fill(0)
+        }
+    }
+
+    private fun saveRecoveryCode(db: SQLiteDatabase, code: String) {
+        require(RECOVERY_CODE.matches(code))
+        db.insertWithOnConflict("admin_recovery", null, ContentValues().apply {
+            put("id", 1)
+            put("digest", recoveryDigest(code))
+        }, SQLiteDatabase.CONFLICT_REPLACE).also { check(it != -1L) }
+    }
+
+    private fun recoveryDigest(code: String): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(code.toByteArray(Charsets.UTF_8))
+
+    private fun validatePassword(password: String) {
+        require(password.length in 10..128) { "Usa una contraseña de 10 a 128 caracteres." }
+    }
 
     @Synchronized fun createAccounts(first: String, firstPassword: String, second: String, secondPassword: String) {
         val educator = normalize(first)
@@ -68,16 +162,9 @@ class DataStore(context: Context) : SQLiteOpenHelper(context, "caracol.db", null
         val now = SystemClock.elapsedRealtime()
         val previous = attempts[role] ?: Attempts()
         if (now < previous.until) return false
-        val account = readableDatabase.query("accounts", arrayOf("iv", "verifier"),
-            "role = ?", arrayOf(role.name), null, null, null).use { cursor ->
-            if (cursor.moveToFirst()) Account(cursor.getBlob(0), cursor.getBlob(1))
-            else null
-        }
+        val account = account(role)
         val matched = if (account != null && password.length in 1..128) {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, vaultKey, GCMParameterSpec(128, account.iv))
-            cipher.updateAAD(role.name.toByteArray())
-            val stored = cipher.doFinal(account.data)
+            val stored = decryptAccount(role, account)
             val salt = stored.copyOfRange(0, SALT_BYTES)
             val expected = stored.copyOfRange(SALT_BYTES, SALT_BYTES + VERIFIER_BYTES)
             val name = stored.copyOfRange(SALT_BYTES + VERIFIER_BYTES, stored.size)
@@ -101,6 +188,18 @@ class DataStore(context: Context) : SQLiteOpenHelper(context, "caracol.db", null
         return matched
     }
 
+    private fun account(role: Role): Account? = readableDatabase.query("accounts", arrayOf("iv", "verifier"),
+        "role = ?", arrayOf(role.name), null, null, null).use { cursor ->
+        if (cursor.moveToFirst()) Account(cursor.getBlob(0), cursor.getBlob(1)) else null
+    }
+
+    private fun decryptAccount(role: Role, account: Account): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, vaultKey, GCMParameterSpec(128, account.iv))
+        cipher.updateAAD(role.name.toByteArray())
+        return cipher.doFinal(account.data)
+    }
+
     fun record(reading: Reading) {
         val db = writableDatabase
         db.beginTransaction()
@@ -114,15 +213,16 @@ class DataStore(context: Context) : SQLiteOpenHelper(context, "caracol.db", null
                 put("demo", reading.simulated)
                 put("captured", reading.capturedAt)
             })
-            db.execSQL("DELETE FROM readings WHERE id NOT IN (SELECT id FROM readings ORDER BY id DESC LIMIT 300)")
+            db.execSQL("DELETE FROM readings WHERE id NOT IN (SELECT id FROM readings ORDER BY captured DESC, id DESC LIMIT 300)")
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
     }
 
-    fun recent(): List<Reading> = readableDatabase.rawQuery(
-        "SELECT seq, raw, hidden, alarm, armed, demo, captured FROM readings ORDER BY id DESC LIMIT 30", null
+    fun recent(limit: Int = 30): List<Reading> = readableDatabase.rawQuery(
+        "SELECT seq, raw, hidden, alarm, armed, demo, captured FROM readings ORDER BY captured DESC, id DESC LIMIT ?",
+        arrayOf(limit.coerceIn(1, 300).toString())
     ).use { rows ->
         buildList {
             while (rows.moveToNext()) {
@@ -182,5 +282,6 @@ class DataStore(context: Context) : SQLiteOpenHelper(context, "caracol.db", null
         private const val VERIFIER_BYTES = 32
         private const val VAULT_ALIAS = "caracol-account-v1"
         private val USER = Regex("[a-z0-9_.-]{3,32}")
+        private val RECOVERY_CODE = Regex("[A-Za-z0-9_-]{32}")
     }
 }

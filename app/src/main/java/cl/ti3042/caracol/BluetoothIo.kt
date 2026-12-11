@@ -106,7 +106,7 @@ class BluetoothIo(device: BluetoothDevice, private val notify: (Event) -> Unit) 
                 lastTelemetry = SystemClock.elapsedRealtime()
                 if (!message.reading.armed) ready = false
             }
-            is SerialMessage.Ack -> Unit
+            is SerialMessage.Ack, is SerialMessage.Buffered -> Unit
         }
         notify(Event.Data(message))
     }

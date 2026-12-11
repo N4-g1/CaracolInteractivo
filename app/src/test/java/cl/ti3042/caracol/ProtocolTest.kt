@@ -8,6 +8,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProtocolTest {
+    @Test fun parsesBufferedReadingsAsHistoricalSafeState() {
+        val before = System.currentTimeMillis()
+        val sample = (parseSerial("B,42,512,1500") as SerialMessage.Buffered).reading
+        assertEquals(42L, sample.sequence)
+        assertEquals(512, sample.raw)
+        assertFalse(sample.armed)
+        assertTrue(sample.hidden)
+        assertTrue(sample.capturedAt in (before - 1500)..(System.currentTimeMillis() - 1500))
+        listOf("B,42,1024,0", "B,42,512,-1", "B,42,512,4294967296", "B,42,512")
+            .forEach { assertNull(it, parseSerial(it)) }
+    }
+
     @Test fun parsesNoiseAndFailSafeState() {
         val safe = (parseSerial("T,23,0,1,0,0") as SerialMessage.Telemetry).reading
         assertEquals(0, safe.percent)
