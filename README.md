@@ -28,7 +28,7 @@ La aplicación identifica las lecturas de simulación. El porcentaje se deriva d
 
 ## Montaje de Arduino Uno
 
-El montaje usa una matriz **1088AS de 16 patas** conectada al Uno. Identifica la pata 1 mediante la muesca y verifica la numeración de tu pieza con el [pinout de la 1088AS](https://blog.uelectronics.com/tarjetas-desarrollo/arduino/como-programar-y-a-hacer-la-conexion-matriz-led8x8/). Usa las patas de la matriz de la tabla y los pines del Uno indicados aquí.
+El montaje usa una matriz **1088AS de 16 patas** conectada al Uno. Identifica la pata 1 mediante la muesca y verifica la numeración y la polaridad de tu pieza con la [ficha técnica de la TOP-CC-1088AS-N4](https://www.makerguides.com/wp-content/uploads/2020/06/1088AS-Datasheet.pdf#page=3). Usa las patas de la matriz de la tabla y los pines del Uno indicados aquí.
 
 | Componente | Conexión |
 | --- | --- |
@@ -38,10 +38,12 @@ El montaje usa una matriz **1088AS de 16 patas** conectada al Uno. Identifica la
 
 | Señal | 1088AS, patas en orden | Arduino Uno, pines en el mismo orden |
 | --- | --- | --- |
-| Filas F1 a F8, ánodos | 9, 14, 8, 12, 1, 7, 2, 5 | D2, D3, D4, D5, D6, D7, D8, D9 |
-| Columnas C1 a C8, cátodos | 13, 3, 4, 10, 6, 11, 15, 16 | D10, D11, D12, D13, A0, A1, A2, A3 |
+| Filas F1 a F8, cátodos | 9, 14, 8, 12, 1, 7, 2, 5 | D2, D3, D4, D5, D6, D7, D8, D9 |
+| Columnas C1 a C8, ánodos | 13, 3, 4, 10, 6, 11, 15, 16 | D10, D11, D12, D13, A0, A1, A2, A3 |
 
-Instala **una resistencia de 2,7 kΩ en serie por cada columna**. En este montaje el Uno alimenta toda la fila activa por un solo pin, así que la resistencia limita la suma de las corrientes de los LED de esa fila. Si el zumbador es activo, cambia `PASSIVE_BUZZER` a `false`. Si requiere más corriente de la que puede entregar un pin, usa una etapa con transistor.
+Usa **2,7 kΩ en serie por columna** o **tres resistencias de 1 kΩ en serie por columna**. Un pin del Uno conduce la corriente de toda la fila activa. Si tu matriz tiene filas a ánodo, cambia `ROWS_ARE_CATHODES` a `false`. Si el zumbador es activo, cambia `PASSIVE_BUZZER` a `false`. Si requiere más corriente de la que puede entregar un pin, usa una etapa con transistor.
+
+Cada cuadro de la animación tiene ocho bytes, uno por fila. En cada byte el bit 7 corresponde a C1 y el bit 0 a C8. Un bit en `1` enciende ese LED con la polaridad adecuada. Al encender el Uno se muestra el caparazón.
 
 El HC-05 usa **9600 baudios en modo de datos**. Conecta **1 kΩ** entre D1 y el nodo de RXD y **2 kΩ** entre ese nodo y GND. D0 y D1 también se usan para cargar el sketch por USB. Con el Uno apagado, desconecta los dos cables de señal del HC-05 antes de cargar **firmware/CaracolArduino/CaracolArduino.ino** con la placa **Arduino Uno** seleccionada. Apaga el Uno antes de volver a conectarlos.
 

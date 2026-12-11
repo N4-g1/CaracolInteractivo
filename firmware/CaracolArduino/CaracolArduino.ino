@@ -1,12 +1,17 @@
+#include <avr/pgmspace.h>
 #include <avr/wdt.h>
 #include <stdio.h>
 #include <string.h>
 
 // Arduino Uno. RX D0 <- HC-05 TX, TX D1 -> divisor de voltaje -> HC-05 RX.
 HardwareSerial &radio = Serial;
-// 1088AS: los ánodos forman las filas. Cada columna lleva una resistencia.
+// 1088AS: filas F1-F8 (patas 9,14,8,12,1,7,2,5).
 constexpr uint8_t ROWS[8] = {2, 3, 4, 5, 6, 7, 8, 9};
+// Columnas C1-C8 (patas 13,3,4,10,6,11,15,16), con una resistencia por columna.
 constexpr uint8_t COLUMNS[8] = {10, 11, 12, 13, A0, A1, A2, A3};
+constexpr bool ROWS_ARE_CATHODES = true;  // TOP-CC-1088AS-N4
+constexpr uint8_t ROW_ON = ROWS_ARE_CATHODES ? LOW : HIGH;
+constexpr uint8_t COLUMN_ON = ROWS_ARE_CATHODES ? HIGH : LOW;
 constexpr uint8_t BUZZER = A5;
 constexpr uint8_t POT = A4;
 constexpr bool PASSIVE_BUZZER = true;
@@ -17,25 +22,26 @@ constexpr unsigned long BEEP_MS = 140;
 constexpr unsigned long ROW_US = 1000;
 constexpr unsigned long FRAME_MS = 150;
 
-const uint8_t WALK[][8] = {
-  {0x00, 0x00, 0x50, 0x7C, 0x72, 0x2A, 0x1F, 0x00},
-  {0x00, 0x00, 0xA0, 0xF8, 0xE4, 0x54, 0x3E, 0x00}
+// Los cuadros tienen un byte por fila. El bit 7 es C1 y el bit 0 es C8.
+const uint8_t WALK[][8] PROGMEM = {
+  {0b00000000, 0b00000000, 0b01010000, 0b01111100, 0b01110010, 0b00101010, 0b00011111, 0b00000000},
+  {0b00000000, 0b00000000, 0b10100000, 0b11111000, 0b11100100, 0b01010100, 0b00111110, 0b00000000}
 };
-const uint8_t SCARED[][8] = {
-  {0x00, 0x00, 0x01, 0x1C, 0xA2, 0xAA, 0x1C, 0x00},
-  {0x00, 0x00, 0x82, 0x39, 0x44, 0x54, 0x38, 0x00}
+const uint8_t SCARED[][8] PROGMEM = {
+  {0b00000000, 0b00000000, 0b00000001, 0b00011100, 0b10100010, 0b10101010, 0b00011100, 0b00000000},
+  {0b00000000, 0b00000000, 0b10000010, 0b00111001, 0b01000100, 0b01010100, 0b00111000, 0b00000000}
 };
-const uint8_t ALERT[][8] = {
-  {0x00, 0x00, 0x50, 0x7C, 0x72, 0x2A, 0x1F, 0x00},
-  {0x00, 0xA1, 0xA1, 0xF8, 0xE5, 0x54, 0x3E, 0x00}
+const uint8_t ALERT[][8] PROGMEM = {
+  {0b00000000, 0b00000000, 0b01010000, 0b01111100, 0b01110010, 0b00101010, 0b00011111, 0b00000000},
+  {0b00000000, 0b10100001, 0b10100001, 0b11111000, 0b11100101, 0b01010100, 0b00111110, 0b00000000}
 };
-const uint8_t HIDE[][8] = {
-  {0x00, 0x50, 0x50, 0x7C, 0x72, 0x2A, 0x1F, 0x00},
-  {0x00, 0xA0, 0xA0, 0xF8, 0xE4, 0x54, 0x3E, 0x00},
-  {0x00, 0x00, 0x88, 0x7C, 0x72, 0x2A, 0x1F, 0x00},
-  {0x00, 0x00, 0x00, 0x5C, 0x72, 0x2A, 0x1E, 0x00}
+const uint8_t HIDE[][8] PROGMEM = {
+  {0b00000000, 0b01010000, 0b01010000, 0b01111100, 0b01110010, 0b00101010, 0b00011111, 0b00000000},
+  {0b00000000, 0b10100000, 0b10100000, 0b11111000, 0b11100100, 0b01010100, 0b00111110, 0b00000000},
+  {0b00000000, 0b00000000, 0b10001000, 0b01111100, 0b01110010, 0b00101010, 0b00011111, 0b00000000},
+  {0b00000000, 0b00000000, 0b00000000, 0b01011100, 0b01110010, 0b00101010, 0b00011110, 0b00000000}
 };
-const uint8_t SHELL[8] = {0x00, 0x00, 0x00, 0x38, 0x44, 0x54, 0x38, 0x00};
+const uint8_t SHELL[8] PROGMEM = {0b00000000, 0b00000000, 0b00000000, 0b00111000, 0b01000100, 0b01010100, 0b00111000, 0b00000000};
 
 bool armed = false;
 bool manualHide = false;
@@ -85,16 +91,24 @@ const uint8_t *animationFrame(unsigned long now) {
 void refreshMatrix(unsigned long now) {
   const unsigned long ticks = micros();
   if (ticks - rowStartedAt < ROW_US) return;
+  pinMode(ROWS[activeRow], INPUT);
   digitalWrite(ROWS[activeRow], LOW);
   activeRow = (activeRow + 1) % 8;
   if (activeRow == 0) displayFrame = animationFrame(now);
-  const uint8_t pixels = displayFrame[activeRow];
-  // Las columnas apagadas quedan en alta impedancia y sin pull-up.
+  const uint8_t pixels = pgm_read_byte(displayFrame + activeRow);
+  // Se configura cada columna con la fila anterior ya desconectada.
   for (uint8_t col = 0; col < 8; ++col) {
-    const bool on = pixels & (0x80 >> col);
-    pinMode(COLUMNS[col], on ? OUTPUT : INPUT);
+    const uint8_t pin = COLUMNS[col];
+    if (bitRead(pixels, 7 - col)) {
+      digitalWrite(pin, COLUMN_ON);
+      pinMode(pin, OUTPUT);
+    } else {
+      pinMode(pin, INPUT);
+      digitalWrite(pin, LOW);
+    }
   }
-  digitalWrite(ROWS[activeRow], HIGH);
+  digitalWrite(ROWS[activeRow], ROW_ON);
+  pinMode(ROWS[activeRow], OUTPUT);
   rowStartedAt = ticks;
 }
 
@@ -236,7 +250,7 @@ void checkSerial() {
 void setup() {
   for (uint8_t i = 0; i < 8; ++i) {
     digitalWrite(ROWS[i], LOW);
-    pinMode(ROWS[i], OUTPUT);
+    pinMode(ROWS[i], INPUT);
     digitalWrite(COLUMNS[i], LOW);
     pinMode(COLUMNS[i], INPUT);
   }
