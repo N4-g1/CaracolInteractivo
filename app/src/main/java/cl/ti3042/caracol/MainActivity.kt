@@ -58,12 +58,18 @@ class MainActivity : Activity() {
     private var recovering = false
     private var recoveryCode: String? = null
     private var sessionUser = ""
+    private var recoveryNoticeCount = 0
     private var busy = false
     private var desiredRole = Role.EDUCATOR
     private var role: Role? = null
     private var expiresAt = 0L
     private var screen = Screen.CONNECTION
     private var status = ""
+    private val loginLocks = mutableMapOf<Role, LoginResult>()
+    private var directorLockRevision = 0
+    private val loginNames = mutableMapOf<Role, String>()
+    private var directorLockAddress: String? = null
+    private var refreshLoginControls: (() -> Unit)? = null
 
     private var server: MonitorServer? = null
     private var shareEpoch = 0
@@ -119,6 +125,7 @@ class MainActivity : Activity() {
                 poll()
             }
             updateUi()
+            refreshLoginControls?.invoke()
             main.postDelayed(this, 250)
         }
     }
@@ -126,11 +133,15 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         render()
-        background({ store.hasAccounts() to store.hasAdmin() }) { result ->
+        background({
+            Triple(store.hasAccounts(), store.hasAdmin(),
+                listOf(Role.EDUCATOR, Role.ADMIN).associateWith(store::loginStatus))
+        }) { result ->
             accountsKnown = true
-            result.onSuccess { (accounts, admin) ->
+            result.onSuccess { (accounts, admin, locks) ->
                 hasAccounts = accounts
                 hasAdmin = admin
+                locks.forEach { (account, lock) -> rememberLoginLock(account, lock) }
             }
             if (result.isFailure) status = "No se pudo abrir el almacenamiento local."
             render()
@@ -163,6 +174,7 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
+        refreshLoginControls = null
         monitorValue = null
         monitorDetail = null
         monitorSource = null
@@ -256,12 +268,15 @@ class MainActivity : Activity() {
                         desiredRole = option
                         status = ""
                         render()
+                        if (option == Role.DIRECTOR) {
+                            checkDirectorLock(preferences.getString("endpoint", "").orEmpty(), reportError = false)
+                        }
                     }
                 }
             })
         }
         ui.item(card, roles)
-        val user = ui.field("Usuario", TEXT, 32)
+        val user = ui.field("Usuario", TEXT, 32).apply { setText(loginNames[desiredRole].orEmpty()) }
         val password = ui.field("Contraseña", PASSWORD)
         ui.item(card, user)
         ui.item(card, password)
@@ -283,13 +298,17 @@ class MainActivity : Activity() {
         } else null
         val message = ui.label(status, color = ui.warning)
         if (status.isNotEmpty()) ui.item(card, message)
+        val lockMessage = ui.label("", color = ui.warning)
+        ui.item(card, lockMessage)
         val submit = ui.button(if (busy) "Validando…" else "Ingresar", true) {
+            if (currentLoginLock(endpoint?.text?.toString()) != null) return@button
             val username = user.text.toString().trim()
             val secret = password.text.toString()
             if (username.isBlank() || secret.isEmpty()) {
                 toast("Completa el usuario y la contraseña.")
                 return@button
             }
+            loginNames[desiredRole] = username
             when (desiredRole) {
                 Role.EDUCATOR -> {
                     if (!hasAccounts) { toast("Crea las cuentas en el celular A."); return@button }
@@ -302,13 +321,20 @@ class MainActivity : Activity() {
                 }
             }
         }
-        ui.enable(submit, !busy)
         ui.item(card, submit)
+        val check = if (endpoint != null && !busy) ui.button("Comprobar si se desbloqueó") {
+            checkDirectorLock(endpoint.text.toString(), reportError = true)
+        }.also { ui.item(card, it) } else null
+        refreshLoginControls = {
+            val lock = currentLoginLock(endpoint?.text?.toString())
+            lockMessage.display(lock?.message.orEmpty())
+            lockMessage.visibility = if (lock == null) View.GONE else View.VISIBLE
+            ui.enable(submit, !busy && lock == null)
+            check?.visibility = if (lock == LoginResult.RECOVERY_REQUIRED) View.VISIBLE else View.GONE
+        }
+        refreshLoginControls?.invoke()
         if (!busy) ui.item(card, ui.button("Olvidé mi contraseña") {
-            recovering = true
-            status = ""
-            if (desiredRole == Role.ADMIN && hasAdmin) recoveryCode = store.newRecoveryCode()
-            render()
+            beginRecovery(desiredRole, endpoint?.text?.toString().orEmpty())
         })
         ui.item(body, card)
         if (desiredRole == Role.EDUCATOR && !hasAccounts && !busy) {
@@ -317,6 +343,40 @@ class MainActivity : Activity() {
                 status = ""
                 render()
             })
+        }
+    }
+
+    private fun beginRecovery(target: Role, address: String) {
+        val endpoint = if (target == Role.DIRECTOR) {
+            try {
+                Endpoint.parse(address)
+            } catch (_: IllegalArgumentException) {
+                toast("Ingresa la IP y la huella del celular A para enviar el aviso.")
+                return
+            }
+        } else null
+        if (endpoint != null) preferences.edit().putString("endpoint", endpoint.toString()).apply()
+        hideKeyboard()
+        recovering = true
+        busy = true
+        status = "Enviando aviso de recuperación…"
+        render()
+        background({
+            if (endpoint != null) {
+                RemoteMonitor(endpoint).requestRecovery()
+            } else {
+                store.requestRecovery(target)
+            }
+        }) { result ->
+            busy = false
+            if (target == Role.ADMIN && hasAdmin) recoveryCode = store.newRecoveryCode()
+            status = when {
+                result.isFailure -> "No se pudo registrar el aviso. Si usas el celular B, verifica que el celular A comparta por Wi-Fi."
+                target != Role.DIRECTOR && !hasAccounts -> "Todavía no hay cuentas configuradas en este celular."
+                target == Role.ADMIN && !hasAdmin -> "Todavía no hay administrador en este celular."
+                else -> "Solicitud recibida. El administrador puede revisarla en el celular A."
+            }
+            render()
         }
     }
 
@@ -375,7 +435,7 @@ class MainActivity : Activity() {
             val secret = password.text.toString()
             if (!validNewPassword(secret, confirm.text.toString())) return@button
             changeAccount(
-                rejected = "No se pudo confirmar la contraseña de Educadora. Revisa los datos o espera un minuto.",
+                rejected = "No se pudo confirmar la contraseña de Educadora. Revisa los datos o solicita recuperar el acceso.",
                 work = { store.createAdmin(educator, current, name, secret, code) }
             ) {
                 hasAdmin = true
@@ -388,7 +448,7 @@ class MainActivity : Activity() {
     }
 
     private fun adminPanel(body: LinearLayout) {
-        val card = ui.card("Restablecer una contraseña")
+        val card = ui.card("Administrar cuentas")
         val roles = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
         val educator = choice(Role.EDUCATOR.label)
         val director = choice(Role.DIRECTOR.label)
@@ -397,9 +457,22 @@ class MainActivity : Activity() {
         roles.check(educator.id)
         ui.item(card, roles)
         val current = ui.field("Contraseña actual del administrador", PASSWORD)
+        ui.item(card, current)
+        ui.item(card, ui.button("Reactivar cuenta", true) {
+            val user = sessionUser
+            val secret = current.text.toString()
+            val target = if (roles.checkedRadioButtonId == director.id) Role.DIRECTOR else Role.EDUCATOR
+            changeAccount(
+                rejected = "Contraseña de administrador incorrecta o cuenta bloqueada.",
+                work = { store.reactivateManagedAccount(user, secret, target) }
+            ) {
+                loginLocks.remove(target)
+                if (role == Role.ADMIN) status = "Cuenta de ${target.label} reactivada."
+            }
+        }.apply { isEnabled = !busy })
         val password = ui.field("Nueva contraseña de la cuenta", PASSWORD)
         val confirm = ui.field("Repite la nueva contraseña", PASSWORD)
-        listOf(current, password, confirm).forEach { ui.item(card, it) }
+        listOf(password, confirm).forEach { ui.item(card, it) }
         accountStatus(card)
         ui.item(card, ui.button("Restablecer contraseña", true) {
             val user = sessionUser
@@ -408,10 +481,11 @@ class MainActivity : Activity() {
             val replacement = password.text.toString()
             if (!validNewPassword(replacement, confirm.text.toString())) return@button
             changeAccount(
-                rejected = "Contraseña de administrador incorrecta o acceso temporalmente bloqueado.",
+                rejected = "Contraseña de administrador incorrecta o cuenta bloqueada.",
                 work = { store.resetManagedPassword(user, secret, target, replacement) }
             ) {
                 if (role == Role.ADMIN) status = "Contraseña de ${target.label} actualizada."
+                loginLocks.remove(target)
             }
         }.apply { isEnabled = !busy })
         ui.item(body, card)
@@ -420,11 +494,12 @@ class MainActivity : Activity() {
     private fun recoveryForm(body: LinearLayout) {
         val card = ui.card("Recuperar acceso")
         val nextCode = recoveryCode
+        accountStatus(card)
         if (nextCode == null) {
             val message = if (desiredRole == Role.ADMIN) {
                 "La cuenta de administrador se crea desde la sesión de Educadora en el celular A."
             } else {
-                "Pide al administrador que restablezca tu contraseña en el celular A."
+                "Pide al administrador que reactive tu cuenta o restablezca tu contraseña en el celular A."
             }
             ui.item(card, ui.label(message, color = ui.softInk))
         } else {
@@ -433,7 +508,6 @@ class MainActivity : Activity() {
             val confirm = ui.field("Repite la nueva contraseña", PASSWORD)
             listOf(currentCode, password, confirm).forEach { ui.item(card, it) }
             recoveryCodeLabel(card, nextCode)
-            accountStatus(card)
             ui.item(card, ui.button("Guardé el nuevo código y quiero recuperar el acceso", true) {
                 val code = currentCode.text.toString().trim()
                 val replacement = password.text.toString()
@@ -444,6 +518,7 @@ class MainActivity : Activity() {
                 ) {
                     recoveryCode = null
                     recovering = false
+                    loginLocks.remove(Role.ADMIN)
                     status = "Contraseña actualizada. Ingresa como Administrador."
                 }
             }.apply { isEnabled = !busy })
@@ -498,14 +573,27 @@ class MainActivity : Activity() {
         busy = true
         status = ""
         render()
-        background({ store.authenticate(accountRole, user, secret) }) { result ->
+        background({
+            val login = store.signIn(accountRole, user, secret)
+            val noticeCount = if (login == LoginResult.SUCCESS && accountRole == Role.ADMIN) {
+                runCatching { store.recoveryNotices().size }.getOrDefault(0)
+            } else 0
+            login to noticeCount
+        }) { result ->
             busy = false
-            if (result.getOrDefault(false)) {
+            val (login, noticeCount) = result.getOrElse { LoginResult.INVALID to 0 }
+            rememberLoginLock(accountRole, login)
+            if (login == LoginResult.SUCCESS) {
                 role = accountRole
                 sessionUser = user
+                recoveryNoticeCount = noticeCount
                 expiresAt = SystemClock.elapsedRealtime() + SESSION_MS
                 screen = Screen.CONNECTION
-            } else status = "Acceso rechazado. Revisa las credenciales o vuelve a intentar en un minuto."
+            } else status = when {
+                result.isFailure -> "No se pudo verificar el acceso."
+                login != LoginResult.RECOVERY_REQUIRED -> login.message
+                else -> ""
+            }
             render()
         }
     }
@@ -518,6 +606,7 @@ class MainActivity : Activity() {
             return
         }
         preferences.edit().putString("endpoint", endpoint.toString()).apply()
+        ++directorLockRevision
         hideKeyboard()
         busy = true
         status = ""
@@ -528,6 +617,7 @@ class MainActivity : Activity() {
         }) { result ->
             busy = false
             result.onSuccess { (monitor, token) ->
+                rememberLoginLock(Role.DIRECTOR, null)
                 remote = monitor
                 remoteToken = token
                 directorArchive = AtomicFile(File(noBackupFilesDir, "history-${endpoint.pin}.json"))
@@ -538,7 +628,12 @@ class MainActivity : Activity() {
                 nextPoll = 0
             }.onFailure { error ->
                 status = when (error) {
-                    is Unauthorized -> "Acceso rechazado. Revisa las credenciales o espera un minuto."
+                    is LoginBlocked -> {
+                        directorLockAddress = endpoint.toString()
+                        rememberLoginLock(Role.DIRECTOR, LoginResult.RECOVERY_REQUIRED)
+                        ""
+                    }
+                    is Unauthorized -> if (error.lastAttempt) LoginResult.LAST_ATTEMPT.message else LoginResult.INVALID.message
                     is javax.net.ssl.SSLException -> "No se pudo establecer HTTPS. Comprueba la IP y la huella del celular A."
                     else -> "No se pudo conectar. Revisa la IP, el Wi-Fi y que A comparta el monitoreo."
                 }
@@ -547,11 +642,40 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun rememberLoginLock(account: Role, decision: LoginResult?) {
+        if (decision == LoginResult.RECOVERY_REQUIRED) loginLocks[account] = decision
+        else loginLocks.remove(account)
+    }
+
+    private fun currentLoginLock(address: String?): LoginResult? {
+        val lock = loginLocks[desiredRole] ?: return null
+        if (desiredRole == Role.DIRECTOR &&
+            !address?.trim().equals(directorLockAddress, ignoreCase = true)) return null
+        return lock
+    }
+
+    private fun checkDirectorLock(address: String, reportError: Boolean) {
+        val endpoint = runCatching { Endpoint.parse(address) }.getOrNull() ?: return
+        val revision = ++directorLockRevision
+        background({ RemoteMonitor(endpoint).loginStatus() }) { result ->
+            if (revision != directorLockRevision || role != null || desiredRole != Role.DIRECTOR || busy || recovering) return@background
+            result.onSuccess { lock ->
+                directorLockAddress = endpoint.toString()
+                rememberLoginLock(Role.DIRECTOR, lock)
+                refreshLoginControls?.invoke()
+                if (reportError && lock == null) toast("Puedes volver a ingresar.")
+            }.onFailure {
+                if (reportError) toast("No se pudo consultar el bloqueo en el celular A.")
+            }
+        }
+    }
+
     private fun signOut(message: String) {
         val oldRemote = remote
         val oldToken = remoteToken
         role = null
         sessionUser = ""
+        recoveryNoticeCount = 0
         administeringAccounts = false
         recoveryCode = null
         remote = null
@@ -606,6 +730,9 @@ class MainActivity : Activity() {
                 status = ""
                 render()
             })
+            val notices = if (recoveryNoticeCount > 0) "Avisos de recuperación ($recoveryNoticeCount)"
+                else "Avisos de recuperación"
+            ui.item(body, ui.button(notices, action = ::showRecoveryNotices))
         }
 
         val demo = ui.card("Ensayo sin Arduino")
@@ -643,6 +770,22 @@ class MainActivity : Activity() {
         ui.item(body, demo)
     }
 
+    private fun showRecoveryNotices() {
+        if (role != Role.ADMIN) return
+        background({ store.recoveryNotices() }) { result ->
+            if (!visible || role != Role.ADMIN) return@background
+            result.onSuccess { notices ->
+                val formatter = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM)
+                val items = notices.map { formatter.format(Date(it)) }
+                AlertDialog.Builder(this).setTitle("Avisos de recuperación").setPositiveButton("Cerrar", null)
+                    .apply {
+                        if (items.isEmpty()) setMessage("Todavía no hay solicitudes de recuperación.")
+                        else setItems(items.toTypedArray(), null)
+                    }.show()
+            }.onFailure { toast("No se pudieron cargar los avisos.") }
+        }
+    }
+
     private fun shareCard(body: LinearLayout) {
         val share = ui.card("Segundo celular")
         ui.item(share, ui.label("Los teléfonos deben estar en la misma red Wi-Fi o en una red con acceso entre ellos.",
@@ -673,7 +816,15 @@ class MainActivity : Activity() {
         shareStatus = ""
         val attempt = ++shareEpoch
         render()
-        background({ MonitorServer(address, store, feed) }) { result ->
+        background({
+            MonitorServer(address, store, feed) {
+                main.post {
+                    if (visible && attempt == shareEpoch && role == Role.EDUCATOR) {
+                        toast("Nueva solicitud de recuperación. El administrador puede verla en Avisos de recuperación.")
+                    }
+                }
+            }
+        }) { result ->
             if (attempt != shareEpoch || role != Role.EDUCATOR || !visible) {
                 result.getOrNull()?.close()
                 return@background

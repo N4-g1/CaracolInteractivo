@@ -25,6 +25,10 @@ La aplicación identifica las lecturas de simulación. El porcentaje se deriva d
 - El **Administrador** puede conectar el Arduino por Bluetooth, ver las lecturas y usar el **Activador**.
 - Para cambiar la contraseña de **Educadora** o **Directora**, ingresa como **Administrador** en el celular A y abre **Administrar cuentas** desde **Conexión**. Selecciona la cuenta y confirma con tu contraseña de administrador.
 - Si olvidas la contraseña de administrador, selecciona ese rol y pulsa **Olvidé mi contraseña**. Ingresa el código guardado y conserva el nuevo código que aparece. Al confirmar el cambio, el código anterior deja de funcionar.
+- Tras dos contraseñas incorrectas para un usuario existente, la app avisa que queda un intento. El tercer fallo desactiva **Ingresar** y mantiene la cuenta bloqueada hasta su reactivación. El historial de intentos sobrevive al reinicio de la app.
+- El administrador puede seleccionar **Educadora** o **Directora** en **Administrar cuentas**, confirmar su propia contraseña y pulsar **Reactivar cuenta**. La cuenta de administrador bloqueada se recupera mediante su código guardado.
+- **Olvidé mi contraseña** registra un aviso en el celular A. Desde el celular B, A debe estar compartiendo por Wi-Fi y B debe tener su dirección y huella. En **Avisos de recuperación**, el Administrador solo ve la fecha y la hora de la solicitud.
+- En reposo, cada contraseña tiene un verificador PBKDF2-HMAC-SHA256 con sal aleatoria, protegido con AES-GCM y Android Keystore. En tránsito, las solicitudes entre celulares usan HTTPS con verificación de la huella SHA-256 del certificado. Las cuentas se configuran en la app.
 
 ## Montaje de Arduino Uno
 
@@ -65,7 +69,7 @@ El segundo Android sincroniza una copia privada del historial de la educadora mi
 
 | Prueba | Resultado esperado |
 | --- | --- |
-| Login correcto, contraseña errónea y cinco fallos | Se respeta el rol y se aplica una espera de 60 s tras cinco fallos |
+| Login correcto y tres contraseñas incorrectas | Se respeta el rol, se advierte tras el segundo fallo y se bloquea la cuenta tras el tercero hasta su reactivación |
 | Dos Android, misma red | B recibe lecturas y consulta el historial. Solo A envía órdenes |
 | Huella incorrecta | B rechaza el enlace HTTPS antes de autenticarse |
 | Perilla por debajo y por encima del umbral | El estado automático cambia y Mostrar se rechaza con nivel alto |

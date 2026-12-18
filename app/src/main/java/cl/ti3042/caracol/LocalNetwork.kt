@@ -76,7 +76,10 @@ fun wifiAddress(context: Context): Inet4Address? {
     }
 }
 
-class MonitorServer(address: Inet4Address, private val store: DataStore, private val feed: LiveFeed) : AutoCloseable {
+class MonitorServer(
+    address: Inet4Address, private val store: DataStore, private val feed: LiveFeed,
+    private val onRecoveryRequested: () -> Unit = {}
+) : AutoCloseable {
     private val random = SecureRandom()
     private val sessions = ConcurrentHashMap<String, Long>()
     private val sockets = ConcurrentHashMap.newKeySet<SSLSocket>()
@@ -169,6 +172,16 @@ class MonitorServer(address: Inet4Address, private val store: DataStore, private
         if (length !in 0..2048 || headers.containsKey("transfer-encoding")) return respond(socket, 400)
         val now = SystemClock.elapsedRealtime()
         sessions.entries.removeIf { it.value <= now }
+        if (method == "POST" && path == "/recovery") {
+            if (length != 0) return respond(socket, 400)
+            if (store.requestRecovery(Role.DIRECTOR)) {
+                onRecoveryRequested()
+            }
+            return respond(socket, 200)
+        }
+        if (method == "GET" && path == "/login-status") {
+            return respond(socket, 200, loginStatusJson(store.loginStatus(Role.DIRECTOR)))
+        }
         if (method == "POST" && path == "/login") {
             val payload = ByteArray(length).also { DataInputStream(input).readFully(it) }
             val login = try {
@@ -176,8 +189,12 @@ class MonitorServer(address: Inet4Address, private val store: DataStore, private
             } catch (_: org.json.JSONException) {
                 return respond(socket, 400)
             }
-            if (!store.authenticate(Role.DIRECTOR, login.optString("user"), login.optString("password"))) {
-                return respond(socket, 401)
+            val decision = store.signIn(Role.DIRECTOR, login.optString("user"), login.optString("password"))
+            when (decision) {
+                LoginResult.SUCCESS -> Unit
+                LoginResult.INVALID -> return respond(socket, 401)
+                LoginResult.LAST_ATTEMPT -> return respond(socket, 401, loginStatusJson(decision))
+                LoginResult.RECOVERY_REQUIRED -> return respond(socket, 429, loginStatusJson(decision))
             }
             val token = Base64.encodeToString(ByteArray(32).also(random::nextBytes),
                 Base64.NO_WRAP or Base64.NO_PADDING or Base64.URL_SAFE)
@@ -235,11 +252,18 @@ class RemoteMonitor(private val endpoint: Endpoint) {
     fun signIn(user: String, password: String): String = call("/login",
         payload = JSONObject().put("user", user).put("password", password)).getString("token")
 
+    fun requestRecovery() { call("/recovery", method = "POST") }
+
+    internal fun loginStatus(): LoginResult? = parseLoginStatus(call("/login-status"))
+
     fun snapshot(token: String) = Snapshot.fromJson(call("/snapshot", token))
     fun history(token: String) = Reading.listFromJson(call("/history", token).getJSONArray("readings"))
     fun signOut(token: String) { call("/logout", token, JSONObject()) }
 
-    private fun call(path: String, token: String? = null, payload: JSONObject? = null): JSONObject {
+    private fun call(
+        path: String, token: String? = null, payload: JSONObject? = null,
+        method: String = if (payload == null) "GET" else "POST"
+    ): JSONObject {
         val connection = URL("https://"+endpoint.ip+":"+PORT+path).openConnection() as HttpsURLConnection
         try {
             connection.sslSocketFactory = ssl.socketFactory
@@ -251,12 +275,13 @@ class RemoteMonitor(private val endpoint: Endpoint) {
             }
             connection.instanceFollowRedirects = false
             connection.connectTimeout = 2_500
-            connection.readTimeout = 3_500
+            // Password verification is intentionally expensive on the host phone.
+            connection.readTimeout = if (path == "/login") 20_000 else 3_500
             connection.useCaches = false
+            connection.requestMethod = method
             token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
             if (payload != null) {
                 val bytes = payload.toString().toByteArray(Charsets.UTF_8)
-                connection.requestMethod = "POST"
                 connection.doOutput = true
                 connection.setRequestProperty("Content-Type", "application/json")
                 connection.setFixedLengthStreamingMode(bytes.size)
@@ -264,7 +289,17 @@ class RemoteMonitor(private val endpoint: Endpoint) {
             }
             when (connection.responseCode) {
                 200 -> return connection.inputStream.use { JSONObject(readLimited(it, 65_536)) }
-                401 -> throw Unauthorized()
+                401 -> {
+                    val lastAttempt = path == "/login" && connection.errorStream?.use {
+                        JSONObject(readLimited(it, 2048)).optString("status") == LoginResult.LAST_ATTEMPT.name
+                    } == true
+                    throw Unauthorized(lastAttempt)
+                }
+                429 -> {
+                    val decision = connection.errorStream?.use { parseLoginStatus(JSONObject(readLimited(it, 2048))) }
+                    if (decision != LoginResult.RECOVERY_REQUIRED) throw IOException("Respuesta de bloqueo inválida.")
+                    throw LoginBlocked()
+                }
                 else -> throw IOException("El servidor no pudo completar la solicitud.")
             }
         } finally {
@@ -273,8 +308,20 @@ class RemoteMonitor(private val endpoint: Endpoint) {
     }
 }
 
-class Unauthorized : IOException()
+class Unauthorized(val lastAttempt: Boolean = false) : IOException()
 
+internal class LoginBlocked : IOException()
+
+private fun loginStatusJson(decision: LoginResult?): JSONObject = JSONObject()
+    .put("status", decision?.name ?: "AVAILABLE")
+    .put("retryMs", 0) // Permite que un cliente de la versión anterior reconozca el bloqueo permanente.
+
+private fun parseLoginStatus(json: JSONObject): LoginResult? =
+    when (json.optString("status")) {
+        "AVAILABLE" -> null
+        "RECOVERY_REQUIRED" -> LoginResult.RECOVERY_REQUIRED
+        else -> throw IOException("Respuesta de bloqueo inválida.")
+    }
 private class PinnedCertificate(private val expected: String) : X509TrustManager {
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 
@@ -301,6 +348,7 @@ private fun respond(socket: SSLSocket, status: Int, json: JSONObject = JSONObjec
         200 -> "OK"
         400 -> "Bad Request"
         401 -> "Unauthorized"
+        429 -> "Too Many Requests"
         404 -> "Not Found"
         else -> "Service Unavailable"
     }
